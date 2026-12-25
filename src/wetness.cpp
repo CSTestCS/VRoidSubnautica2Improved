@@ -1,12 +1,14 @@
-// VRoidWetness.dll - per-material wetness settings for VRoid Avatar for Subnautica 2, version 1.1.1.
+// VRoidWetness.dll - additions to VRoid Avatar for Subnautica 2, version 1.1.1: per-material wetness settings, and
+// showing the whole avatar while Scripts/thirdperson.lua has moved the camera behind it.
 //
-// VRoidAvatar.dll is closed and ships unmodified. This DLL patches four places in the loaded copy, in memory,
+// VRoidAvatar.dll is closed and ships unmodified. This DLL patches six places in the loaded copy, in memory,
 // after checking that it is exactly the build these addresses were taken from. On any other build it does nothing.
 //
 //   calc      (material, wetness) -> brightness, roughness, sheen, normal strength; replaced by calcHook
 //   frame     pushes those values to the game every frame; wrapped by frameHook, which adds the rest
 //   mode      picks the "Opaque"/"Mask" engine material; modeHook can pick "Blend" for transparency
 //   gravity   the acceleration of one hair/cloth joint; gravityStub scales it by how wet the joint is
+//   perspective, primitive   what the game says about first person; see the view section
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
@@ -47,17 +49,20 @@ template <class T> struct Span { T *first, *last, *cap; size_t size() const { re
 
 constexpr size_t kFabrics = 26;
 constexpr uintptr_t kFabricList = 0x23bc0, kCalc = 0x23d60, kFrame = 0x4c7e0, kCreate = 0x4d570,
-                    kMakeWide = 0x48f30, kName = 0x4c500, kInvoke = 0x3bdf0;
+                    kMakeWide = 0x48f30, kName = 0x4c500, kInvoke = 0x3bdf0, kAskBool = 0x47cd0, kFindValue = 0x39610;
 constexpr uintptr_t kPartStates = 0xd9980, kPartFabrics = 0xd96b0, kPartWetness = 0xd9830, kPartMeshes = 0xd9630,
                     kMaterials = 0xd95d0;
 
 struct Site { uintptr_t rva; unsigned char original[8]; size_t size; unsigned char opcode; };
-constexpr Site kSites[4] = {
+constexpr Site kSites[] = {
     {0x4c963, {0xe8, 0xf8, 0x73, 0xfd, 0xff}, 5, 0xe8},                    // call calc
     {0x52421, {0xe8, 0xba, 0xa3, 0xff, 0xff}, 5, 0xe8},                    // call frame
     {0x4d65a, {0xe8, 0xd1, 0xb8, 0xff, 0xff}, 5, 0xe8},                    // call makeWide
     {0x2e5fa, {0x66, 0x0f, 0x10, 0xe5, 0x66, 0x0f, 0xef, 0xc9}, 8, 0xe9},  // movupd xmm4,xmm5; pxor xmm1,xmm1
+    {0x52300, {0xe8, 0xcb, 0x59, 0xff, 0xff}, 5, 0xe8},                    // call askBool(GetCurrentPlayerPerspective)
+    {0x524e2, {0xe8, 0x29, 0x71, 0xfe, 0xff}, 5, 0xe8},                    // call findValue(FirstPersonPrimitiveType)
 };
+constexpr int kSiteCount = sizeof kSites / sizeof *kSites;
 
 char *g_base;
 Fabric *g_fabrics;
@@ -361,6 +366,23 @@ void frameHook() {
     guarded(afterFrame);
 }
 
+// ---- view ----
+
+// In first person the mod shrinks the avatar's head away and draws the avatar as a first-person object. The game
+// does not know about our third-person camera and still reports first person, so answer for it while that is on.
+bool g_thirdPerson;
+
+bool perspectiveHook(void *character, const wchar_t *function, bool fallback) {
+    return g_thirdPerson || fn<bool (*)(void *, const wchar_t *, bool)>(kAskBool)(character, function, fallback);
+}
+
+uint8_t *primitiveHook(void *mesh, const wchar_t *property) {
+    static uint8_t ordinary;
+    uint8_t *value = fn<uint8_t *(*)(void *, const wchar_t *)>(kFindValue)(mesh, property);
+    ordinary = 0;
+    return value && g_thirdPerson ? &ordinary : value;
+}
+
 // ---- patching ----
 
 // In the joint loop: rbx = joint (soaked-in water at +48, surface water at +50, both 0..1), [rsp+c8] = its Fabric,
@@ -406,10 +428,10 @@ bool install() {
     if (known && base == g_base && thunks && !memcmp(base + kSites[0].rva, thunks + 0x100, 5))
         return logLine("mods were reloaded; still running"), true;
     for (const Site &site : kSites) known = known && !memcmp(base + site.rva, site.original, site.size);
-    if (!known) return logLine("this VRoidAvatar.dll is not version 1.1.1; wetness settings are off"), false;
+    if (!known) return logLine("this VRoidAvatar.dll is not version 1.1.1; wetness settings and third person avatar are off"), false;
 
     thunks = allocateNear(base);
-    if (!thunks) return logLine("no memory near VRoidAvatar.dll; wetness settings are off"), false;
+    if (!thunks) return logLine("no memory near VRoidAvatar.dll; wetness settings and third person avatar are off"), false;
     g_base = base;
     g_fabrics = fn<Span<Fabric> *(*)()>(kFabricList)()->first;
     g_gravityFabrics = g_fabrics;
@@ -424,10 +446,11 @@ bool install() {
     g_sent.clear();
     loadSettings();
 
-    void *targets[4] = {reinterpret_cast<void *>(calcHook), reinterpret_cast<void *>(frameHook),
-                        reinterpret_cast<void *>(modeHook), reinterpret_cast<void *>(gravityStub)};
-    unsigned char patches[4][8];
-    for (int i = 0; i < 4; i++) {
+    void *targets[kSiteCount] = {reinterpret_cast<void *>(calcHook), reinterpret_cast<void *>(frameHook),
+                        reinterpret_cast<void *>(modeHook), reinterpret_cast<void *>(gravityStub),
+                        reinterpret_cast<void *>(perspectiveHook), reinterpret_cast<void *>(primitiveHook)};
+    unsigned char patches[kSiteCount][8];
+    for (int i = 0; i < kSiteCount; i++) {
         unsigned char *thunk = thunks + i * 16;  // jmp [rip+0]; address
         const unsigned char jump[6] = {0xff, 0x25};
         memcpy(thunk, jump, 6);
@@ -442,8 +465,8 @@ bool install() {
     VirtualProtect(thunks, 0x1000, PAGE_EXECUTE_READ, &old);
     DWORD textSize = 0xb3000;
     if (!VirtualProtect(base + 0x1000, textSize - 0x1000, PAGE_EXECUTE_READWRITE, &old))
-        return logLine("Windows did not allow the change; wetness settings are off"), false;
-    for (int i = 0; i < 4; i++) memcpy(base + kSites[i].rva, patches[i], kSites[i].size);
+        return logLine("Windows did not allow the change; wetness settings and third person avatar are off"), false;
+    for (int i = 0; i < kSiteCount; i++) memcpy(base + kSites[i].rva, patches[i], kSites[i].size);
     VirtualProtect(base + 0x1000, textSize - 0x1000, old, &old);
     FlushInstructionCache(GetCurrentProcess(), base + 0x1000, textSize - 0x1000);
     logLine("ready");
@@ -469,3 +492,7 @@ extern "C" __declspec(dllexport) int wetness_init(void *) {
     }
     return 0;  // no Lua results
 }
+
+// Called from Scripts/thirdperson.lua, on the game thread, when the camera moves out of or back into the head.
+extern "C" __declspec(dllexport) int view_third(void *) { g_thirdPerson = true; return 0; }
+extern "C" __declspec(dllexport) int view_first(void *) { g_thirdPerson = false; return 0; }

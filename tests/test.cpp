@@ -26,7 +26,7 @@ Object *fakeFind(void *, const wchar_t *path, bool, bool) {
 void *fakeRoot(void *) { return nullptr; }
 uint16_t *fakeSize(Function *f) { static uint16_t wrong = 200; return breakScalar && f->name == L"SetScalarParameterValue" ? &wrong : &f->size; }
 Function *fakeFunction(void *, const wchar_t *n) {
-    static const std::map<std::wstring, int> sizes{{L"Conv_StringToName", 0x18}, {L"MakeSoftObjectPath", 0x30},
+    static const std::map<std::wstring, int> sizes{{L"GetCurrentPlayerPerspective", 1}, {L"Conv_StringToName", 0x18}, {L"MakeSoftObjectPath", 0x30},
         {L"Conv_SoftObjPathToSoftObjRef", 0x48}, {L"LoadAsset_Blocking", 0x30}, {L"CreateDynamicMaterialInstance", 0x20},
         {L"SetScalarParameterValue", 12}, {L"K2_GetScalarParameterValue", 12}, {L"SetVectorParameterValue", 0x18},
         {L"SetTextureParameterValue", 0x10}, {L"K2_GetTextureParameterValue", 0x10}};
@@ -38,7 +38,8 @@ Function *fakeFunction(void *, const wchar_t *n) {
 }
 void fakeEvent(Object *o, Function *f, char *p) {
     auto nm = [&] { return names.at(*(uint64_t *)p); };
-    if (f->name == L"Conv_StringToName") {
+    if (f->name == L"GetCurrentPlayerPerspective") *p = 0;
+    else if (f->name == L"Conv_StringToName") {
         std::wstring s = *(wchar_t **)p;
         size_t i = std::find(names.begin(), names.end(), s) - names.begin();
         if (i == names.size()) names.push_back(s);
@@ -173,6 +174,20 @@ int main(int, char **argv) {
     CHECK(near_(gravityAt(F + 7, 0, 0, 980), 980) && near_(gravityAt(F + 7, .5, 0, 980), 1960));
     CHECK(near_(gravityAt(F + 7, .5, 1, 980), 2940) && near_(gravityAt(F + 4, 1, 1, 980), 980));
     CHECK(near_(gravityAt((Fabric *)&wet, 1, 1, 980), 980));
+
+    // Third person: go through the patched calls themselves.
+    auto patched = [&](int site) { int32_t d; memcpy(&d, base + kSites[site].rva + 1, 4); return base + kSites[site].rva + 5 + d; };
+    auto ask = (bool (*)(void *, const wchar_t *, bool))patched(4);
+    auto find = (uint8_t *(*)(void *, const wchar_t *))patched(5);
+    static uint8_t primitive = 1;
+    global<void *>(0xd9150) = (void *)(void *(*)(void *, const wchar_t *))[](void *, const wchar_t *) -> void * { return &primitive; };
+    CHECK(!ask(states[0].material, L"GetCurrentPlayerPerspective", true) && *find(states[0].material, L"x") == 1);
+    view_third(nullptr);
+    CHECK(ask(states[0].material, L"GetCurrentPlayerPerspective", true) && *find(states[0].material, L"x") == 0 && primitive == 1);
+    CHECK(!find(nullptr, L"x"));
+    view_first(nullptr);
+    CHECK(!ask(states[0].material, L"GetCurrentPlayerPerspective", true) && *find(states[0].material, L"x") == 1);
+    global<void *>(0xd9150) = (void *)fakeRoot;
 
     // Bad input: reported, limited or ignored, never fatal.
     write("junk\n[nope]\ngravity=2\n[hair]\nroughness=abc\nroughness=7\nshine=1\ngravity=-1\nmetallic=nan\n[metal\n");

@@ -12,7 +12,7 @@ if not tick then
     print("[VRoidAvatar] Could not load VRoidAvatar.dll: " .. tostring(why) .. "\n")
     return
 end
--- Per-material wetness settings (wetness.ini). The avatar works without this, so a failure is only reported.
+-- Per-material wetness settings (wetness.ini) and showing the avatar's head in third person. The avatar works without this, so a failure is only reported.
 local wetness, wetnessWhy = package.loadlib(folder .. "\\VRoidWetness.dll", "wetness_init")
 if wetness then
     wetness()
@@ -23,5 +23,10 @@ if EngineTickAvailable and LoopInGameThreadAfterFrames then
     LoopInGameThreadAfterFrames(1, function() tick() end)
 else
     LoopInGameThreadWithDelay(8, function() tick() end)
+end
+-- Third-person camera (camera.ini).
+local ok, problem = pcall(function() require("thirdperson").start(folder) end)
+if not ok then
+    print("[VRoidAvatar] Third person is off: " .. tostring(problem) .. "\n")
 end
 print("[VRoidAvatar] Loaded. Press F8 in game to choose an avatar.\n")
