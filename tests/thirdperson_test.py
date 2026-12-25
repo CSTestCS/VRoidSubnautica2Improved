@@ -23,7 +23,7 @@ arms, cameras = {}, {}
 world = new({}, { SpawnActor = function(_, class, at, rot) assert(class == cameraClass and at.X == 1)
     local c = new({}, { CameraComponent = new({}, { bConstrainAspectRatio = true, fov = 0, SetFieldOfView = function(s, f) s.fov = f end }),
         parent = false, K2_AttachToComponent = function(s, arm, socket) assert(socket == "SpringEndpoint"); s.parent = arm end,
-        K2_DestroyActor = function(s) s.kill() end })
+        K2_GetActorLocation = function() return { X = 1, Y = 2, Z = 253 } end, K2_DestroyActor = function(s) s.kill() end })
     cameras[#cameras + 1] = c; return c end })
 function newPawn(name) return new({}, { GetFullName = function() return name end, GetWorld = function() return world end,
     K2_GetActorLocation = function() return { X = 1, Y = 2, Z = 3 } end,
@@ -33,9 +33,10 @@ function newPawn(name) return new({}, { GetFullName = function() return name end
             K2_DestroyComponent = function(s, owner) assert(owner:IsValid()); s.kill() end })
         arms[#arms + 1] = a; return a end }) end
 armClass, cameraClass = new({}, {}), new({}, {})
-pawn = newPawn("BP_SN2PlayerCharacter_C /Game/x")
+pawn = newPawn("BP_Character_01_C /Game/x")
 pc = new({}, { Pawn = pawn, view = pawn, GetViewTarget = function(s) return s.view end,
-    PlayerCameraManager = new({}, { GetFOVAngle = function() return 95 end }),
+    PlayerCameraManager = new({}, { GetFOVAngle = function() return 95 end,
+        GetCameraLocation = function() return { X = 1, Y = 2, Z = 253 } end }),
     SetViewTargetWithBlend = function(s, t, a, b, c, d) assert(d == false); s.view = t end })
 game = new({}, {})
 statics = new({}, { GetPlayerController = function(_, g, i) assert(g == game and i == 0); return pc end })
@@ -62,19 +63,26 @@ for _ = 1, 99 do keys.DOWN() end step(); assert(a.TargetArmLength == 1000)
 for _ = 1, 99 do keys.UP() end step(); assert(a.TargetArmLength == 50)
 keys.F9(); step(); assert(pc.view == pawn and head == "view_first" and not a:IsValid() and not cameras[1]:IsValid())
 keys.F9(); step(); assert(on() and arms[2].TargetArmLength == 50)          -- the chosen distance is remembered
-local cutscene = new({}, {})
-pc.view = cutscene; step(); step(); assert(pc.view == cutscene and head == "view_first")
+local cutscene = new({}, { GetFullName = function() return "Cutscene_C x" end })
+pc.view = cutscene; step(); step(); assert(pc.view == cutscene and head == "view_first" and log[#log]:find("showing Cutscene_C"))
 pc.view = pawn; step(); assert(on() and head == "view_third" and #arms == 2)     -- and taken back afterwards
-local old = pawn; pawn = newPawn("BP_SN2PlayerCharacter_C 2"); pc.Pawn = pawn; pc.view = pawn; old.kill()
+local old = pawn; pawn = newPawn("BP_Character_01_C 2"); pc.Pawn = pawn; pc.view = pawn; old.kill()
 step(); step(); assert(on() and #arms == 3)                                      -- respawn
-local vehicle = newPawn("BP_Tadpole_C"); pc.Pawn = vehicle; pc.view = vehicle
-step(); assert(pc.view == vehicle and head == "view_first" and not arms[3]:IsValid())
+local vehicle = newPawn("BP_Tadpole_C /Game/Character/x"); pc.Pawn = vehicle; pc.view = vehicle
+step(); assert(log[#log]:find("controlling BP_Tadpole_C") and pc.view == vehicle and head == "view_first" and not arms[3]:IsValid())
 pc.Pawn = pawn; pc.view = pawn; step(); assert(on())
 local realPc = pc; pc = nil; step(); pc = realPc; step(); step(); assert(on())      -- loading screen
 pc.view = pc; step(); assert(on())
 keys.F9(); step(); fail = true; keys.F9(); step(); step()
 assert(pc.view == pawn and head == "view_first" and log[#log]:find("engine trouble"))
 fail = nil; keys.F9(); step(); assert(on())                                      -- can be tried again
+
+for _ = 1, 25 do step() end
+assert(log[#log]:find("picture is 0 cm from the camera, the camera 250 cm"))
+-- The game's normal view may be something other than the character: the key takes it, and gives the same one back.
+keys.F9(); step(); local own = new({}, { GetFullName = function() return "OwnView_C x" end }); pc.view = own
+keys.F9(); step(); assert(on()); pc.view = own; step(); assert(on())
+keys.F9(); step(); assert(pc.view == own and log[#log]:find("off"))
 
 local s = mod.parse("distance = 9999 ; far\r\nside=-20\nheight=x\ntoggle_key = f7\nnonsense = 1\n")
 assert(s.distance == 1000 and s.side == -20 and s.height == 60 and s.toggle_key == "F7" and log[#log]:find("nonsense"))

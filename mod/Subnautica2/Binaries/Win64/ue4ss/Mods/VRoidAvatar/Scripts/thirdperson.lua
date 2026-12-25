@@ -38,15 +38,27 @@ local folder, fileText
 local settings = {}
 local setView = {}  -- tells the avatar mod whether to show the head
 local wanted, zoomSteps = false, 0
-local rig  -- { pawn, arm, camera, shown } while third person is set up
+local pressed = false  -- switched on by key, not yet acted on
+local rig  -- { pawn, arm, camera, home, shown, age } while third person is set up; home = the game's normal view
+local lastNote
 
 local function say(text) print("[VRoidAvatar] " .. text .. "\n") end
+
+-- Says what is going on, once per change, so that UE4SS.log explains a camera that does not appear.
+local function note(text)
+    if text ~= lastNote then
+        lastNote = text
+        say("Third person: " .. text)
+    end
+end
 
 local function valid(object)
     if not object then return false end
     local ok, result = pcall(function() return object:IsValid() end)
     return ok and result
 end
+
+local function describe(object) return valid(object) and object:GetFullName() or "nothing" end
 
 local function same(a, b) return valid(a) and valid(b) and a:GetAddress() == b:GetAddress() end
 
@@ -100,12 +112,14 @@ end
 local function findPlayer()
     local statics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local game = FindFirstOf("GameInstance")
-    if not valid(statics) or not valid(game) then return end
+    if not valid(statics) or not valid(game) then return nil, nil, "the game is not ready" end
     local controller = statics:GetPlayerController(game, 0)
-    if not valid(controller) then return end
+    if not valid(controller) then return nil, nil, "there is no player yet" end
     local pawn = controller.Pawn
-    if valid(pawn) and pawn:GetFullName():find("PlayerCharacter", 1, true) then return controller, pawn end
-    return controller
+    if not valid(pawn) then return controller, nil, "there is no character yet" end
+    -- The full name starts with the class, BP_Character_01_C at the time of writing. Vehicles are something else.
+    if pawn:GetFullName():match("^%S*"):find("Character", 1, true) then return controller, pawn end
+    return controller, nil, "you are controlling " .. describe(pawn)
 end
 
 local function remove(controller)
@@ -113,8 +127,9 @@ local function remove(controller)
     local old = rig
     showHead(false)
     rig = nil
-    if valid(controller) and valid(old.pawn) and same(controller:GetViewTarget(), old.camera) then
-        controller:SetViewTargetWithBlend(old.pawn, 0.0, 0, 0.0, false)
+    local home = valid(old.home) and old.home or old.pawn
+    if valid(controller) and valid(home) and same(controller:GetViewTarget(), old.camera) then
+        controller:SetViewTargetWithBlend(home, 0.0, 0, 0.0, false)
     end
     if valid(old.camera) then old.camera:K2_DestroyActor() end
     if valid(old.arm) and valid(old.pawn) then old.arm:K2_DestroyComponent(old.pawn) end
@@ -125,7 +140,7 @@ local function build(controller, pawn)
     local cameraClass = StaticFindObject("/Script/Engine.CameraActor")
     if not valid(armClass) or not valid(cameraClass) then error("this version of the game has no spring arm or camera") end
 
-    rig = { pawn = pawn, shown = false }
+    rig = { pawn = pawn, shown = false, age = 0 }
     local arm = pawn:AddComponentByClass(armClass, false, {
         Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
         Translation = { X = 0.0, Y = 0.0, Z = 0.0 },
@@ -151,13 +166,25 @@ local function build(controller, pawn)
     camera:K2_AttachToComponent(arm, FName("SpringEndpoint"), 2, 2, 1, false)  -- snap position and rotation, keep scale
 end
 
+-- One second after the camera is up, record whether the picture really comes from it.
+local function check(controller)
+    rig.age = rig.age + 1
+    if rig.age ~= 20 then return end
+    local seen, placed = controller.PlayerCameraManager:GetCameraLocation(), rig.camera:K2_GetActorLocation()
+    local body = rig.pawn:K2_GetActorLocation()
+    local function gap(a, b) return ((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2) ^ 0.5 end
+    say(string.format("Third person check: the picture is %.0f cm from the camera, the camera %.0f cm from the character",
+        gap(seen, placed), gap(placed, body)))
+end
+
 local function update()
     if not wanted and not rig then return end
-    local controller, pawn = findPlayer()
+    local controller, pawn, waiting = findPlayer()
 
     -- A new character (respawn, loading, entering a vehicle) needs a new rig.
     if rig and (not wanted or not same(rig.pawn, pawn) or not valid(rig.arm) or not valid(rig.camera)) then remove(controller) end
-    if not wanted or not pawn then return end
+    if not wanted then return note("off") end
+    if not pawn then return note("waiting, " .. waiting) end
 
     if zoomSteps ~= 0 then
         settings.distance = clamp(settings.distance + zoomSteps * ZOOM_STEP, NUMBERS.distance[2], NUMBERS.distance[3])
@@ -165,29 +192,39 @@ local function update()
         if rig then rig.arm.TargetArmLength = settings.distance end
     end
 
-    -- Only ever take the view from the player, never from a cutscene, vehicle or other camera of the game.
+    -- Take the view from the player, not from a cutscene, vehicle or other camera of the game. Pressing the key while
+    -- in control of the character means that whatever is shown at that moment is the normal view.
     local view = controller:GetViewTarget()
-    -- After loading, the view can be on nothing or on the controller itself; that is not another camera either.
-    if not valid(view) or same(view, pawn) or same(view, controller) then
+    if rig and same(view, rig.camera) then
+        showHead(true)
+        check(controller)
+    elseif pressed or not valid(view) or same(view, pawn) or same(view, controller) or (rig and same(view, rig.home)) then
         if not rig then build(controller, pawn) end
+        rig.home = valid(view) and not same(view, controller) and view or pawn
         controller:SetViewTargetWithBlend(rig.camera, 0.0, 0, 0.0, false)
         showHead(true)
-    elseif rig then
-        showHead(same(view, rig.camera))
+        note("on, in place of " .. describe(rig.home))
+    else
+        if rig then showHead(false) end
+        note("waiting, the game is showing " .. describe(view))
     end
+    pressed = false
 end
 
 function M.step()
     local ok, problem = pcall(update)
     if ok then return end
     say("third person stopped: " .. tostring(problem))
-    wanted = false
+    wanted, pressed = false, false
     pcall(function() remove((findPlayer())) end)
 end
 
 function M.toggle()
     wanted = not wanted
+    pressed = wanted
     zoomSteps = 0
+    lastNote = nil
+    say("Third person key pressed: " .. (wanted and "on" or "off"))
     if wanted then readSettings() end
 end
 
